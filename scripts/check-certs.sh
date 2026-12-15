@@ -14,8 +14,10 @@
 #   - fewer than CERT_MIN_HOURS left (Caddy renews well before that)
 #
 # On failure it logs to syslog (tag: welfare-cert-check), prints to stderr,
-# exits 1, and emails CERT_ALERT_EMAIL if set, using the app's own email
-# settings from the repo .env (SMTP_* or RESEND_API_KEY).
+# exits 1, and emails CERT_ALERT_EMAIL if set, using the email settings
+# saved in the app (Settings > Email, Mongo `configs` collection), read via
+# `docker exec` into the Mongo container. Same rule as the API: provider
+# "resend" uses RESEND_API_KEY, anything else uses SMTP (OUTLOOK_* keys).
 #
 # Install (as root on the prod server), runs daily at 06:00:
 #   chmod +x /path/to/welfare/scripts/check-certs.sh
@@ -27,25 +29,31 @@
 #   CERT_CONNECT      host:port to connect to (default: 127.0.0.1:443)
 #   CERT_MIN_HOURS    minimum remaining validity in hours (default: 2)
 #   CERT_ALERT_EMAIL  recipient for alert emails (unset = no email)
-#   ENV_FILE          app env file to read email settings from (default: repo .env)
+#   MONGO_CONTAINER   Mongo container holding app settings (default: welfare-mongodb)
+#   MONGO_DB          database name (default: welfare)
 
 set -uo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ENV_FILE="${ENV_FILE:-$SCRIPT_DIR/../.env}"
+MONGO_CONTAINER="${MONGO_CONTAINER:-welfare-mongodb}"
+MONGO_DB="${MONGO_DB:-welfare}"
 CERT_HOSTS="${CERT_HOSTS:-welfarems.internal.nacoc.gov.gh api.welfarems.internal.nacoc.gov.gh minio.welfarems.internal.nacoc.gov.gh}"
 CERT_CONNECT="${CERT_CONNECT:-127.0.0.1:443}"
 CERT_MIN_HOURS="${CERT_MIN_HOURS:-2}"
 CERT_ALERT_EMAIL="${CERT_ALERT_EMAIL:-}"
 
-# Read KEY from the environment, falling back to ENV_FILE (no sourcing).
-env_get() {
-  local key="$1" val="${!1:-}"
-  if [[ -z "$val" && -f "$ENV_FILE" ]]; then
-    val="$(grep -E "^[[:space:]]*${key}=" "$ENV_FILE" | tail -n1 | cut -d= -f2- \
-      | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'$/\1/")"
-  fi
-  printf '%s' "$val"
+# Load the app's email settings from Mongo into CFG[key]=value.
+# Uses the container's own root credentials, so nothing secret is passed here.
+declare -A CFG=()
+load_email_config() {
+  local out key val
+  out="$(docker exec "$MONGO_CONTAINER" sh -c \
+    'mongosh --quiet -u "$MONGO_INITDB_ROOT_USERNAME" -p "$MONGO_INITDB_ROOT_PASSWORD" --authenticationDatabase admin "$1" --eval "
+      db.configs.find({ key: { \$in: [\"EMAIL_PROVIDER\",\"EMAIL_FROM_ADDRESS\",\"EMAIL_FROM_NAME\",\"RESEND_API_KEY\",\"OUTLOOK_HOST\",\"OUTLOOK_PORT\",\"OUTLOOK_USERNAME\",\"OUTLOOK_PASSWORD\"] } })
+        .forEach(d => print(d.key + \"\t\" + String(d.value).replace(/[\r\n]/g, \"\")))"' \
+    _ "$MONGO_DB" 2>&1)" || { echo "alert: could not read email settings from $MONGO_CONTAINER: $out" >&2; return 1; }
+  while IFS=$'\t' read -r key val; do
+    [[ -n "$key" ]] && CFG["$key"]="$val"
+  done <<<"$out"
 }
 
 # Minimal JSON string escaping (backslash, quote, newline, CR, tab).
@@ -99,26 +107,36 @@ printf 'CERT CHECK FAILED on %s\n%s\n\n%s\n' "$(hostname)" "$summary" "$details"
 
 send_alert() {
   [[ -z "$CERT_ALERT_EMAIL" ]] && return 0
-  local from subject body provider
-  from="$(env_get EMAIL_FROM_ADDRESS)"; from="${from:-noreply@welfare.local}"
+  load_email_config || return 1
+  local from from_name subject body provider
+  from="${CFG[EMAIL_FROM_ADDRESS]:-noreply@welfare.local}"
+  from_name="${CFG[EMAIL_FROM_NAME]:-Welfare System}"
   subject="[welfare] TLS certificate check FAILED on $(hostname)"
   body="$(printf '%s\n\n%s\n\nFix: stop caddy, delete /data/caddy/certificates/local in the caddy_data volume (keep pki/), start caddy. Never delete root.crt/root.key.\n' "$summary" "$details")"
-  provider="$(env_get EMAIL_PROVIDER)"; provider="${provider:-resend}"
+  provider="${CFG[EMAIL_PROVIDER]:-outlook365}"
 
-  if [[ "$provider" == "smtp" ]]; then
-    local h port user pass url tmp
-    h="$(env_get SMTP_HOST)"; port="$(env_get SMTP_PORT)"; port="${port:-587}"
-    user="$(env_get SMTP_USER)"; pass="$(env_get SMTP_PASS)"
-    [[ -z "$h" ]] && { echo "alert: SMTP_HOST not set, email skipped" >&2; return 1; }
+  if [[ "$provider" != "resend" ]]; then
+    # Same transport as the API: OUTLOOK_* host/port, STARTTLS required (465 = implicit TLS).
+    local h port user pass url msg cfg rc
+    h="${CFG[OUTLOOK_HOST]:-smtp.office365.com}"; port="${CFG[OUTLOOK_PORT]:-587}"
+    user="${CFG[OUTLOOK_USERNAME]:-}"; pass="${CFG[OUTLOOK_PASSWORD]:-}"
     if [[ "$port" == "465" ]]; then url="smtps://$h:$port"; else url="smtp://$h:$port"; fi
-    tmp="$(mktemp)"
-    printf 'From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s\r\n' "$from" "$CERT_ALERT_EMAIL" "$subject" "$body" > "$tmp"
-    local auth=(); [[ -n "$user" ]] && auth=(--user "$user:$pass")
-    curl -sS --ssl --url "$url" "${auth[@]}" --mail-from "$from" --mail-rcpt "$CERT_ALERT_EMAIL" --upload-file "$tmp"
-    local rc=$?; rm -f "$tmp"; return $rc
+    msg="$(mktemp)"; cfg="$(mktemp)"; chmod 600 "$cfg"
+    printf 'From: "%s" <%s>\nTo: %s\nSubject: %s\nDate: %s\n\n%s\n' \
+      "$from_name" "$from" "$CERT_ALERT_EMAIL" "$subject" "$(date -R)" "$body" > "$msg"
+    # Credentials go in a 0600 curl config file, not on the command line (ps-visible).
+    if [[ -n "$user" ]]; then
+      local u="${user//\\/\\\\}" p="${pass//\\/\\\\}"
+      printf 'user = "%s:%s"\n' "${u//\"/\\\"}" "${p//\"/\\\"}" > "$cfg"
+    fi
+    curl -sS --ssl-reqd --crlf --config "$cfg" --url "$url" \
+      --mail-from "$from" --mail-rcpt "$CERT_ALERT_EMAIL" --upload-file "$msg"
+    rc=$?; rm -f "$msg" "$cfg"
+    (( rc == 0 )) || echo "alert: SMTP send via $h:$port failed (curl exit $rc)" >&2
+    return $rc
   else
-    local key; key="$(env_get RESEND_API_KEY)"
-    [[ -z "$key" ]] && { echo "alert: RESEND_API_KEY not set, email skipped" >&2; return 1; }
+    local key="${CFG[RESEND_API_KEY]:-}"
+    [[ -z "$key" ]] && { echo "alert: RESEND_API_KEY not set in Settings, email skipped" >&2; return 1; }
     local json
     json="$(printf '{"from":"%s","to":["%s"],"subject":"%s","text":"%s"}' \
       "$(json_esc "$from")" "$(json_esc "$CERT_ALERT_EMAIL")" "$(json_esc "$subject")" "$(json_esc "$body")")"
@@ -127,5 +145,9 @@ send_alert() {
   fi
 }
 
-send_alert || logger -p user.err -t welfare-cert-check "alert email to $CERT_ALERT_EMAIL failed" 2>/dev/null || true
+if send_alert; then
+  [[ -n "$CERT_ALERT_EMAIL" ]] && echo "alert email sent to $CERT_ALERT_EMAIL" >&2
+else
+  logger -p user.err -t welfare-cert-check "alert email to $CERT_ALERT_EMAIL failed" 2>/dev/null || true
+fi
 exit 1
